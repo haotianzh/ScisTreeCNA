@@ -39,6 +39,15 @@ def main():
     parser.add_argument("--tree-batch", type=int, default=64, help="Tree batch size")
     parser.add_argument("--node-batch", type=int, default=64, help="Node batch size")
     parser.add_argument("--verbose", action="store_true", default=False, help="Enable verbose output")
+    parser.add_argument("--allele-specific", action="store_true", default=False,
+                        help="Use the allele-specific JSC-AS model (input may be ref|alt|cn or ref|alt|cn_maj|cn_min); "
+                             "writes {prefix}_events.tsv with homolog-resolved copy-number events per branch and site")
+    parser.add_argument("--genotype", choices=["final", "placement"], default="final",
+                        help="Genotype definition: 'final' (mutant copies present in the decoded genotype) or "
+                             "'placement' (all cells below the mutation branch)")
+    parser.add_argument("--cn-per-segment", default=None,
+                        help="Optional file with one segment id per site (same order as the input rows); the copy number "
+                             "of a segment is then attached to one site per segment")
 
     args = parser.parse_args()
 
@@ -51,6 +60,13 @@ def main():
     except Exception as e:
         console.print(f"Error loading .csv: {e}")
         sys.exit(1)
+
+    segments = None
+    if args.cn_per_segment:
+        segments = [line.strip() for line in open(args.cn_per_segment) if line.strip()]
+        if len(segments) != reads.shape[0]:
+            console.print(f"Error: {len(segments)} segment ids for {reads.shape[0]} sites.")
+            sys.exit(1)
 
     # 3. Run Inference
     # We pass the parsed arguments into your existing infer function
@@ -67,7 +83,10 @@ def main():
             cn_noise=args.cn_noise,
             tree_batch_size=args.tree_batch,
             node_batch_size=args.node_batch,
-            verbose=args.verbose
+            verbose=args.verbose,
+            model="jsc-as" if args.allele_specific else "jsc",
+            genotype=args.genotype,
+            segments=segments,
         )
     except Exception as e:
         console.print(f"Error during inference: {e}")
@@ -86,6 +105,26 @@ def main():
         console.print(f"Tree saved to {tree_output_path}")
     except Exception as e:
         console.print(f"Failed to save tree: {e}")
+
+    # Save allele-specific events
+    if args.allele_specific:
+        try:
+            from .scistreecna import map_allele_specific_events
+            ann = map_allele_specific_events(reads, tree, cell_names=cell_names, site_names=site_names,
+                                             cn_min=args.cn_min, cn_max=args.cn_max, ado=args.ado,
+                                             seq_error=args.seq_error, af=args.af, cn_noise=args.cn_noise)
+            ev_path = f"{args.output}_events.tsv"
+            with open(ev_path, "w") as f:
+                f.write("branch_to_node\tcells_below\tsite\tevent\tcopies\tstate_parent\tstate_child\n")
+                for nd in util.TraversalGenerator()(ann):
+                    below = ",".join(sorted(nd.get_leaves())) if not nd.is_leaf() else nd.name
+                    for site, evs in nd.as_events.items():
+                        par = nd.parent.as_states.get(site, "") if not nd.is_root() else ""
+                        for e, k in evs:
+                            f.write(f"{nd.name}\t{below}\t{site}\t{e}\t{k}\t{par}\t{nd.as_states[site]}\n")
+            console.print(f"Allele-specific events saved to {ev_path}")
+        except Exception as e:
+            console.print(f"Failed to map allele-specific events: {e}")
 
     # Save Genotype
     try:

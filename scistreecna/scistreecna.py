@@ -309,7 +309,17 @@ class ScisTreeCNA:
                     index2state[index] = (i, j)
         self.state2index = state2index
         self.index2state = index2state
+        # Flat indices of the three root founder genotypes used by the DP:
+        # wild-type diploid (2,0), heterozygous (1,1) [PM on the stem edge], and
+        # homozygous mutant (0,2). Subclasses with other state spaces override these.
+        self.ROOT_WT_IDX = state2index[(2, 0)]
+        self.ROOT_HET_IDX = state2index[(1, 1)]
+        self.ROOT_HOM_IDX = state2index[(0, 2)]
         # print(self.state2index)
+
+    def mutant_copies(self, state):
+        """Number of mutant copies in a decoded state tuple ((g0, g1) -> g1)."""
+        return state[1]
 
     # def index_gt(self, i, j):
     #     return int((i+j) * (i+j+1) / 2 + i - int((self.CN_MIN) * (self.CN_MIN + 1) / 2))
@@ -628,7 +638,7 @@ class ScisTreeCNA:
 
         # ====== Phase 4: Top-down (Q) pass ======
         all_Q = cp.zeros((total_nodes, h, w), dtype=cp.float32)
-        all_Q[:, :, self.index_gt(2, 0)] = 1.0
+        all_Q[:, :, self.ROOT_WT_IDX] = 1.0
         all_Q = cp.log(all_Q)
         base_Q = all_Q.data.ptr
         tran_prob_mutation_free_t = cp.ascontiguousarray(self.tran_prob_mutation_free.T)
@@ -658,9 +668,9 @@ class ScisTreeCNA:
         # Root: extract U at specific genotype states
         root_U = all_U[root_gpu]  # (n_root, h, w)
         likelihoods_root = cp.zeros((n_root, 3, h), dtype=cp.float32)
-        likelihoods_root[:, 0, :] = root_U[:, :, self.index_gt(0, 2)]
-        likelihoods_root[:, 1, :] = root_U[:, :, self.index_gt(1, 1)]
-        likelihoods_root[:, 2, :] = root_U[:, :, self.index_gt(2, 0)]
+        likelihoods_root[:, 0, :] = root_U[:, :, self.ROOT_HOM_IDX]
+        likelihoods_root[:, 1, :] = root_U[:, :, self.ROOT_HET_IDX]
+        likelihoods_root[:, 2, :] = root_U[:, :, self.ROOT_WT_IDX]
         likelihoods_root = likelihoods_root.reshape(n_root * 3, h)
 
         # Combine and reduce
@@ -814,9 +824,9 @@ class ScisTreeCNA:
         for node in self.traversor(tree):
             if node.is_root():
                 # PM at the root: read U directly at the three founder genotypes
-                likelihoods.append(node.U[:, self.index_gt(1, 1)])
-                likelihoods.append(node.U[:, self.index_gt(0, 2)])
-                likelihoods.append(node.U[:, self.index_gt(2, 0)])
+                likelihoods.append(node.U[:, self.ROOT_HET_IDX])
+                likelihoods.append(node.U[:, self.ROOT_HOM_IDX])
+                likelihoods.append(node.U[:, self.ROOT_WT_IDX])
                 # print(node.name, likelihood)
                 continue
             # PM on this branch: this node's mutation message + siblings' mutation-free
@@ -827,7 +837,7 @@ class ScisTreeCNA:
             likelihood = util.log_mat_vec_mul(
                 node.parent.Q, res.reshape(nsite, 1, self.N)
             )
-            likelihoods.append(likelihood[:, self.index_gt(2, 0)])
+            likelihoods.append(likelihood[:, self.ROOT_WT_IDX])
             branches.append(node.identifier)
         likelihoods = cp.array(likelihoods)
         # print('ll', likelihoods)
@@ -1213,9 +1223,9 @@ class ScisTreeCNA:
                             )
                             # print(tnode.arg)
                     trees.append(t1)
-                log_likelihoods.append(t.root.state[:, self.index_gt(0, 2)])
-                log_likelihoods.append(t.root.state[:, self.index_gt(1, 1)])
-                log_likelihoods.append(t.root.state[:, self.index_gt(2, 0)])
+                log_likelihoods.append(t.root.state[:, self.ROOT_HOM_IDX])
+                log_likelihoods.append(t.root.state[:, self.ROOT_HET_IDX])
+                log_likelihoods.append(t.root.state[:, self.ROOT_WT_IDX])
                 continue
             for node2 in self.traversor(t):
                 if node2.is_leaf():
@@ -1255,7 +1265,7 @@ class ScisTreeCNA:
                             components_arg[child.identifier] = arg_.astype(xp.int8)
                     node2.state = xp.sum(xp.array(components), axis=0)
                     node2.arg = components_arg
-            log_likelihood = t.root.state[:, self.index_gt(2, 0)]
+            log_likelihood = t.root.state[:, self.ROOT_WT_IDX]
             log_likelihoods.append(log_likelihood)
             if return_trees:
                 for tnode in self.traversor(t1):
@@ -1288,8 +1298,8 @@ class ScisTreeCNA:
                 child_state_index = node.arg[child.identifier][site_index][state_index]
                 self._bfs(child, site_index, int(child_state_index))
 
-    def viterbi_decoding(self, probs, tree, sites, use_gpu=True):
-        """For each requested site, pick the MAP PM placement and trace back the
+    def viterbi_decoding_slow(self, probs, tree, sites, use_gpu=True):
+        """[Reference implementation, O(n^2)] For each requested site, pick the MAP PM placement and trace back the
         per-node genotypes, returning one fully-decoded tree per site (each node
         annotated with .cn). The last three likelihood rows are the root founder
         genotypes (0,2)/(1,1)/(2,0); those map to a 'PM at root' decoding."""
@@ -1302,35 +1312,128 @@ class ScisTreeCNA:
         for site in sites:
             L = likelihoods[:, site]
             arg_max = int(L.argmax())  # best PM placement for this site
-            gt = (2, 0)
+            root_idx = self.ROOT_WT_IDX
             # the final three rows encode root founder genotypes (no internal-branch PM)
             if arg_max == 2 * num_cell - 2:
-                gt = (0, 2)
+                root_idx = self.ROOT_HOM_IDX
                 arg_max = -1
             if arg_max == 2 * num_cell - 1:
-                gt = (1, 1)
+                root_idx = self.ROOT_HET_IDX
                 arg_max = -1
             if arg_max == 2 * num_cell:
                 arg_max = -1
             max_tree = trees[arg_max].copy()
-            self._bfs(max_tree.root, site, self.index_gt(gt[0], gt[1]))
+            self._bfs(max_tree.root, site, root_idx)
             decoded_trees.append(max_tree)
         return decoded_trees
 
-    def genotype_calling(self, probs, tree):
-        """Call a binary (site x cell) mutation genotype matrix: a cell is mutant
+    def genotype_calling_slow(self, probs, tree):
+        """[Reference implementation] Call a binary (site x cell) mutation genotype matrix: a cell is mutant
         (1) at a site iff its decoded leaf genotype has g1 > 0 (mutant copies present)."""
         num_cell, num_site, _ = probs.shape
-        decoded_trees = self.viterbi_decoding(probs, tree, range(num_site))
+        decoded_trees = self.viterbi_decoding_slow(probs, tree, range(num_site))
         genotypes = np.zeros((num_site, num_cell), dtype=int)
         for i in range(num_site):
             max_tree = decoded_trees[i]
             for leaf in max_tree.get_leaves():
                 leaf = max_tree[leaf]
                 cn_profile = leaf.cn
-                if cn_profile[1] > 0:  # g1 (mutant copies) > 0 -> mutant
+                if self.mutant_copies(cn_profile) > 0:  # mutant copies present -> mutant
                     genotypes[i, int(leaf.name)] = 1
         return genotypes
+
+    # ------------------------------------------------------------------ fast max-product decoding
+    def _placement_entries(self, tree):
+        """Branch list in the order used by marginal_evaluate_dp: the root contributes three
+        entries (PM on the stem edge -> founder HET, HOM; no PM -> WT), every other node one
+        entry (PM on the branch entering it)."""
+        entries = []
+        for node in self.traversor(tree):
+            if node.is_root():
+                entries += [("het", None), ("hom", None), ("wt", None)]
+            else:
+                entries.append(("pm", node))
+        return entries
+
+    @staticmethod
+    def _post_order(tree):
+        out, stack = [], [(tree.root, False)]
+        while stack:
+            node, done = stack.pop()
+            if done:
+                out.append(node)
+            else:
+                stack.append((node, True))
+                for c in node._children:
+                    stack.append((c, False))
+        return out
+
+    def decode_states(self, probs, tree, indices, sites=None):
+        """Max-product (Viterbi) decoding of the state of every node, per site, given the best
+        PM placement of each site (`indices` from marginal_evaluate_dp). One upward pass over
+        the tree for all sites at once (O(n m N^2)); the branch carrying the PM uses tau_M for
+        its site and tau for all others. Returns {node.name: int array (len(sites),) of state
+        indices}."""
+        ncell, nsite, N = probs.shape
+        sites = np.arange(nsite) if sites is None else np.asarray(list(sites))
+        idx = (indices.get() if hasattr(indices, "get") else np.asarray(indices))[sites]
+        entries = self._placement_entries(tree)
+        pm_name = np.array([entries[i][1].name if entries[i][0] == "pm" else "" for i in idx], dtype=object)
+        root_idx = np.array([{"het": self.ROOT_HET_IDX, "hom": self.ROOT_HOM_IDX}.get(entries[i][0], self.ROOT_WT_IDX)
+                             for i in idx], dtype=np.int64)
+        tauF, tauM = self.tran_prob_mutation_free, self.tran_prob_mutation
+        m = len(sites)
+        sites_gpu = cp.asarray(sites)
+        order = self._post_order(tree)
+        val, arg = {}, {}
+        for node in order:
+            if not node._children:
+                val[id(node)] = probs[int(node.name)][sites_gpu]  # (m, N)
+                continue
+            total = cp.zeros((m, N), dtype=cp.float32)
+            for child in node._children:
+                V = val[id(child)]
+                mask = cp.asarray(pm_name == child.name)
+                T = cp.where(mask[:, None, None], tauM[None, :, :], tauF[None, :, :])  # (m, N_parent, N_child)
+                S = T + V[:, None, :]
+                total += S.max(axis=2)
+                arg[(id(node), id(child))] = S.argmax(axis=2)
+            val[id(node)] = total
+        state = {id(tree.root): cp.asarray(root_idx)}
+        ar = cp.arange(m)
+        for node in reversed(order):
+            s = state[id(node)]
+            for child in node._children:
+                state[id(child)] = arg[(id(node), id(child))][ar, s]
+        return {nd.name: cp.asnumpy(state[id(nd)]) for nd in order}
+
+    def viterbi_decoding(self, probs, tree, sites, use_gpu=True):
+        """For each requested site, decode the MAP state of every node (given the best PM
+        placement of the site) and return one topology copy of `tree` per site with each node
+        annotated by `.cn` = decoded state tuple."""
+        _, indices = self.marginal_evaluate_dp(probs, tree)
+        sites = list(sites)
+        st = self.decode_states(probs, tree, indices, sites)
+        decoded = []
+        for j, _ in enumerate(sites):
+            t = struct_copy_tree(tree)
+            for nd in self._post_order(t):
+                nd.cn = self.index2state[int(st[nd.name][j])]
+            decoded.append(t)
+        return decoded
+
+    def genotype_calling(self, probs, tree):
+        """Final genotypes: a cell is mutant (1) at a site iff its decoded genotype has mutant
+        copies (g1 > 0). Uses the best PM placement per site and one max-product pass."""
+        ncell, nsite, _ = probs.shape
+        _, indices = self.marginal_evaluate_dp(probs, tree)
+        st = self.decode_states(probs, tree, indices)
+        mut = np.array([self.mutant_copies(self.index2state[k]) > 0 for k in range(self.N)])
+        geno = np.zeros((nsite, ncell), dtype=int)
+        for nd in self._post_order(tree):
+            if not nd._children:
+                geno[:, int(nd.name)] = mut[st[nd.name]]
+        return geno
 
 
 def construct_genotype(tree, indices):
@@ -1493,8 +1596,23 @@ def infer(
     verbose=True,
     start_tree=None,
     verbose_mode="all",
+    model="jsc",
+    genotype="final",
+    segments=None,
 ):
     """Main entry point: infer a cell lineage tree and genotype matrix from reads.
+
+    model:    "jsc" (default; genotypes (g0, g1)) or "jsc-as" (allele-specific JSC-AS model
+              with homolog-resolved states (c_M, c_O, g1); see allele_model.py). The JSC-AS
+              model accepts both total-CN (3-channel) and allele-specific (4-channel) input.
+    genotype: "final" (default): a cell is called mutant at a site iff the Viterbi-decoded
+              genotype at that leaf has mutant copies (g1 > 0), so a mutant allele lost by a
+              later copy-number loss is called 0; "placement": every cell below the branch
+              carrying the point mutation is called 1 (historical inheritance).
+    segments: optional (n_sites,) array of segment identifiers. When given, the copy number
+              of each segment is attached to its first site only and set to missing for the
+              other sites of the segment, so that one copy-number call is not used once per
+              SNV under the site-independence approximation (Supplementary Sect. B.8).
 
     Pipeline: build an initial tree (ScisTree2 if start_tree is None, else the
     provided newick/tree) -> estimate average CN to set LAMBDA_T = 2n-1 and
@@ -1514,6 +1632,11 @@ def infer(
         (nsite, ncell) genotype matrix.
     """
     assert cn_min > 0, "cn_min should be greater than 0."
+    assert model in ("jsc", "jsc-as"), "model must be 'jsc' or 'jsc-as'"
+    assert genotype in ("final", "placement"), "genotype must be 'final' or 'placement'"
+    reads = np.asarray(reads)
+    if segments is not None:
+        reads = attach_cn_per_segment(reads, segments)
     n_sites, n_cells, _ = reads.shape
     if cell_names is None:
         cell_names = util.get_default_cell_names(n_cells)
@@ -1540,7 +1663,7 @@ def infer(
     max_iter = max_iter if max_iter > 0 else np.inf
     if verbose:
         console.rule("[bold red]ScisTreeCNA")
-        console.print(f"#Cell: {n_cells} #Site: {n_sites}", justify="center")
+        console.print(f"#Cell: {n_cells} #Site: {n_sites} MODEL: {model.upper()}", justify="center")
         console.print(
             f"CN_MIN: {cn_min} CN_MAX: {cn_max} ADO: {ado} SEQ_ERR: {seq_error} CN_NOISE: {cn_noise}",
             justify="center",
@@ -1551,14 +1674,7 @@ def infer(
         )
         console.rule("[bold red]Local Search")
 
-    s = ScisTreeCNA(
-        CN_MAX=cn_max,
-        CN_MIN=cn_min,
-        LAMBDA_C=cn_avg,
-        LAMBDA_S=1,
-        LAMBDA_T=2 * n_cells - 1,
-        verbose=False,
-    )
+    s = _build_model(model, cn_max, cn_min, cn_avg, n_cells)
     probs = s.init_prob_leaves_gpu(
         reads, ado=ado, seqerr=seq_error, cnerr=cn_noise, af=af
     )
@@ -1572,14 +1688,89 @@ def infer(
         verbose=verbose,
         verbose_mode=verbose_mode,
     )
-    ml2, indices = s.marginal_evaluate_dp(probs, tree)
-    geno = construct_genotype(tree, indices)
+    geno = call_genotypes(s, probs, tree, genotype)
     tree = util.relabel(
         tree, name_map={str(i): name for i, name in enumerate(cell_names)}
     )
 
     console.rule()
     return tree, geno
+
+
+def _build_model(model, cn_max, cn_min, cn_avg, n_cells):
+    """Instantiate the JSC or JSC-AS model with the standard parameter settings."""
+    kw = dict(CN_MAX=cn_max, CN_MIN=cn_min, LAMBDA_C=cn_avg, LAMBDA_S=1, LAMBDA_T=2 * n_cells - 1, verbose=False)
+    if model == "jsc-as":
+        from .allele_model import AlleleScisTreeCNA
+        return AlleleScisTreeCNA(**kw)
+    return ScisTreeCNA(**kw)
+
+
+def call_genotypes(s, probs, tree, genotype="final"):
+    """Binary (nsite, ncell) genotype matrix under the chosen definition (see infer)."""
+    if genotype == "placement":
+        _, indices = s.marginal_evaluate_dp(probs, tree)
+        return construct_genotype(tree, indices)
+    return s.genotype_calling(probs, tree)
+
+
+def attach_cn_per_segment(reads, segments):
+    """Keep the copy-number call of each segment on its first site only.
+
+    reads: (n_sites, n_cells, 3 or 4); segments: (n_sites,) hashable segment ids (sites of a
+    segment need not be contiguous). All sites of a segment except the first (in site order)
+    get a missing copy number (-1), for both total-CN and allele-specific layouts.
+    """
+    reads = np.array(reads, copy=True)
+    seen = set()
+    for i, seg in enumerate(np.asarray(segments)):
+        key = seg.item() if hasattr(seg, "item") else seg
+        if key in seen:
+            reads[i, :, 2:] = -1
+        else:
+            seen.add(key)
+    return reads
+
+
+def map_allele_specific_events(
+    reads,
+    tree,
+    cell_names=None,
+    site_names=None,
+    cn_min=1,
+    cn_max=5,
+    ado=0.1,
+    seq_error=0.01,
+    af=0.5,
+    cn_noise=0.05,
+    sites=None,
+):
+    """Decode homolog-resolved copy-number events on the branches of `tree` (JSC-AS model).
+
+    Returns a copy of `tree` whose nodes carry `as_states[site] = (c_M, c_O, g1)` and
+    `as_events[site] = [(event, k), ...]` for the branch entering the node, with events
+    'PM', 'M+'/'M-' (wild-type copies of the mutation-bearing homolog), 'mut+'/'mut-'
+    (mutant copies), 'O+'/'O-' (other homolog), 'LOHmut' (all mutant copies lost) and
+    'U' (unphased gain/loss when no mutant copy is present). See allele_model.branch_events.
+    """
+    from .allele_model import AlleleScisTreeCNA, homolog_events
+    reads = np.asarray(reads)
+    n_sites, n_cells, _ = reads.shape
+    if cell_names is None:
+        cell_names = util.get_default_cell_names(n_cells)
+    if site_names is None:
+        site_names = util.get_default_site_names(n_sites)
+    if isinstance(tree, str):
+        tree = util.from_newick(tree)
+    tree = util.relabel(tree, name_map={name: str(i) for i, name in enumerate(cell_names)})
+    cn_avg = estimate_copy_number(total_copy_number(reads), tree)
+    s = AlleleScisTreeCNA(CN_MAX=cn_max, CN_MIN=cn_min, LAMBDA_C=cn_avg, LAMBDA_S=1,
+                          LAMBDA_T=2 * n_cells - 1, verbose=False)
+    probs = s.init_prob_leaves_gpu(reads, ado=ado, seqerr=seq_error, cnerr=cn_noise, af=af)
+    sites = list(range(n_sites)) if sites is None else list(sites)
+    decoded = s.viterbi_decoding(probs, tree, sites)
+    ann = homolog_events(decoded, [site_names[i] for i in sites])
+    return util.relabel(ann, name_map={str(i): name for i, name in enumerate(cell_names)})
 
 
 def evaluate(
@@ -1592,10 +1783,12 @@ def evaluate(
     seq_error=0.01,
     af=0.5,
     cn_noise=0.05,
+    model="jsc",
+    genotype="final",
 ):
     """Score a fixed `tree` (no search): build the model from `reads`, compute the
-    marginal log-likelihood with best per-site PM placement, and call genotypes.
-    Returns (marginal_log_likelihood, genotype_matrix)."""
+    marginal log-likelihood with best per-site PM placement, and call genotypes
+    (see infer for `model` and `genotype`). Returns (marginal_log_likelihood, genotype_matrix)."""
     assert cn_min > 0, "cn_min should be greater than 0."
     n_sites, n_cells, _ = reads.shape
     if cell_names is None:
@@ -1607,19 +1800,12 @@ def evaluate(
     )
     cn_avg = estimate_copy_number(total_copy_number(reads), start_tree)
 
-    s = ScisTreeCNA(
-        CN_MAX=cn_max,
-        CN_MIN=cn_min,
-        LAMBDA_C=cn_avg,
-        LAMBDA_S=1,
-        LAMBDA_T=2 * n_cells - 1,
-        verbose=False,
-    )
+    s = _build_model(model, cn_max, cn_min, cn_avg, n_cells)
     probs = s.init_prob_leaves_gpu(
         reads, ado=ado, seqerr=seq_error, cnerr=cn_noise, af=af
     )
     ml, indices = s.marginal_evaluate_dp(probs, tree)
-    geno = construct_genotype(tree, indices)
+    geno = call_genotypes(s, probs, tree, genotype)
     tree = util.relabel(
         tree, name_map={str(i): name for i, name in enumerate(cell_names)}
     )

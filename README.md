@@ -141,6 +141,20 @@ print(scistreecna_geno)  # print imputed binary genotype
 More usage examples can be found in our [tutorials](https://scistreecna.readthedocs.io/en/latest/usage/), which cover input formats, allele-specific copy numbers, mapping copy-number events onto branches, and evaluation against simulated data.
 
 
+### Allele-specific copy numbers and homolog-resolved events (v1.3)
+
+ScisTreeCNA can run the **JSC-AS** model, which resolves the two parental homologs: the state of a site is `(c_M, c_O, g1)` (copies of the homolog carrying the mutation, copies of the other homolog, mutant copies). It accepts total copy numbers (`ref|alt|cn`) or allele-specific major/minor copy numbers (`ref|alt|cn_maj|cn_min`, e.g. from CHISEL; no phasing needed). With total copy numbers its likelihood is identical to the default JSC model.
+
+```python
+tree, geno = scna.infer(reads, cell_names=cell_names, model="jsc-as")      # JSC-AS model
+ann = scna.map_allele_specific_events(reads, tree, cell_names=cell_names)   # per-branch events
+for node in scna.util.TraversalGenerator()(ann):
+    print(node.name, node.as_events)   # {site: [('O-', 1), ('M+', 1), ('PM', 1), ...]}
+```
+Events on the branch entering a node: `PM`, `M+`/`M-` (wild-type copy of the mutation-bearing homolog gained/lost), `mut+`/`mut-` (mutant copy), `O+`/`O-` (other homolog), `LOHmut` (all mutant copies lost), `U` (gain/loss of a parental copy before the mutation; homologs are then unphased). CLI: `scistreecna --allele-specific ...` writes `{prefix}_events.tsv`.
+
+Other options: `genotype="final"` (default; a cell is mutant iff its decoded genotype has mutant copies) or `"placement"` (all cells below the mutation branch); `segments=[...]` (one segment id per site) attaches a shared copy-number call to one site per segment (CLI: `--cn-per-segment file`, `--genotype`).
+
 
 ### Command-Line Interface
 

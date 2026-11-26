@@ -42,9 +42,13 @@ from .scistreecna import (
     infer,
     evaluate,
     map_copy_gain_and_loss,
+    map_allele_specific_events,
+    attach_cn_per_segment,
+    call_genotypes,
     set_cuda_device,
     console,
 )
+from .allele_model import AlleleScisTreeCNA, AlleleStateSpace, AlleleTransitionProbability, homolog_events
 from .topological_sort import batch_topological_sort, topological_sort
 from .transition_solver import TransitionProbability
 
@@ -53,5 +57,5 @@ from .transition_solver import TransitionProbability
 
 # __version__ = "1.1.0"  # fused kernels + continous memory layout
 
-__version__ = "1.2.0"  # bioinformatics review + allelic-specific copy number + accleartion
+__version__ = "1.3.0"  # JSC-AS allele-specific model, final-genotype calling, per-segment CN option
 
