@@ -15,7 +15,7 @@ This command produces two files:
 | `test_output_tree.txt` | Inferred cell lineage tree in Newick format |
 | `test_output_genotype.txt` | Called binary genotype matrix as tab-separated integers, with sites as rows and cells as columns |
 
-With `--allele-specific`, a third file, `test_output_events.tsv`, lists the copy-number events on every branch (see [Allele-specific model](#allele-specific-model)).
+With `--events` or `--allele-specific`, a third file, `test_output_events.tsv`, lists the mutation and copy-number events on every branch, each with its posterior probability (see [Branch events](#branch-events)).
 
 The CLI accepts both total copy-number input (`ref|alt|cn`) and allele-specific copy-number input (`ref|alt|cn_maj|cn_min`). It detects the format automatically. See the [input-format guide](tutorials/input.ipynb) for details.
 
@@ -27,7 +27,8 @@ usage: scistreecna [-h] --input INPUT [--output OUTPUT] [--cn-min CN_MIN]
                    [--af AF] [--max-iter MAX_ITER] [--cn-noise CN_NOISE]
                    [--tree-batch TREE_BATCH] [--node-batch NODE_BATCH]
                    [--verbose] [--allele-specific]
-                   [--genotype {final,placement}]
+                   [--genotype {final,placement}] [--events]
+                   [--event-min-posterior EVENT_MIN_POSTERIOR]
                    [--cn-per-segment CN_PER_SEGMENT]
 ```
 
@@ -37,7 +38,7 @@ usage: scistreecna [-h] --input INPUT [--output OUTPUT] [--cn-min CN_MIN]
 : Path to the input CSV file. Required.
 
 `--output`, `-o`
-: Prefix used for the output files: `{prefix}_tree.txt`, `{prefix}_genotype.txt` and, with `--allele-specific`, `{prefix}_events.tsv`. Default: `output`.
+: Prefix used for the output files: `{prefix}_tree.txt`, `{prefix}_genotype.txt` and, with `--events` or `--allele-specific`, `{prefix}_events.tsv`. Default: `output`.
 
 ### Model parameters
 
@@ -65,6 +66,12 @@ usage: scistreecna [-h] --input INPUT [--output OUTPUT] [--cn-min CN_MIN]
 `--genotype`
 : How the binary genotype matrix is called. `final`: a cell is mutant if its decoded genotype still contains a mutant copy, so cells that later lost all mutant copies are called wild type. `placement`: every cell below the branch carrying the mutation is called mutant. Default: `final`.
 
+`--events`
+: Write the events on every branch and site, with their posterior probabilities, to `{prefix}_events.tsv`. With the default model the events are given in terms of mutant and wild-type copies; with `--allele-specific` the file is always written and the gains and losses of wild-type copies are also assigned to a parental homolog. Disabled by default.
+
+`--event-min-posterior`
+: Used with `--events` or `--allele-specific`. Only events whose posterior probability is at least this value are written to `{prefix}_events.tsv`. Default: `0` (all events are written).
+
 `--cn-per-segment`
 : Path to a text file with one segment id per line, one line per site, in the same order as the rows of the input file. Sites with the same id share one copy-number call (for example, SNVs in the same called segment). The copy number of each segment is then used for its first site only and set to missing for the others, so the same call is not counted several times. Recommended when several SNVs fall in one copy-number segment. Not set by default.
 
@@ -86,13 +93,14 @@ usage: scistreecna [-h] --input INPUT [--output OUTPUT] [--cn-min CN_MIN]
 The default `--tree-batch` value of `64` is conservative. Larger GPUs may support higher values and faster inference. Use `estimate_batch_sizes` to select a value that fits in memory, as described in the [performance guide](performance.md).
 :::
 
-## Allele-specific model
+## Branch events
 
 ```bash
-scistreecna --input reads_allele_specific.csv --output out --allele-specific
+scistreecna --input reads.csv --output out --events                                  # JSC model
+scistreecna --input reads_allele_specific.csv --output out --allele-specific         # JSC-AS model
 ```
 
-`out_events.tsv` has one row per event, with the columns:
+Both commands write `out_events.tsv`, with one row per event and the columns:
 
 | Column | Contents |
 | :--- | :--- |
@@ -101,18 +109,24 @@ scistreecna --input reads_allele_specific.csv --output out --allele-specific
 | `site` | Site name |
 | `event` | Event type (below) |
 | `copies` | Number of copies gained or lost |
-| `state_parent`, `state_child` | Decoded states at the two ends of the branch |
+| `state_parent`, `state_child` | Decoded states at the two ends of the branch: `(g0, g1)` = (wild-type copies, mutant copies) for the JSC model, `(c_M, c_O, g1)` = (copies of the homolog carrying the mutation, copies of the other homolog, mutant copies) for the JSC-AS model |
+| `posterior` | Posterior probability that an event of this type occurs on this branch at this site |
+
+The events come from the most likely states of all nodes. The posterior adds up all states that are consistent with the data, so it shows how certain each event is. On simulated data, events with posterior at least 0.9 were correct about 90% of the time. Lower values were less reliable when the copy-number noise was larger than `--cn-noise` assumes. Single-copy changes on the branch to a single cell are often noise in the copy-number calls; a filter such as `--event-min-posterior 0.8` removes most of them.
 
 Event types:
 
-| Event | Meaning |
-| :--- | :--- |
-| `PM` | The point mutation |
-| `M+`, `M-` | Gain or loss of a wild-type copy of the parental homolog that carries the mutation |
-| `mut+`, `mut-` | Gain or loss of a mutant copy |
-| `O+`, `O-` | Gain or loss of a copy of the other parental homolog |
-| `LOHmut` | Loss of all mutant copies |
-| `U` | Gain or loss of a parental copy before the mutation occurred; the two homologs cannot be distinguished at that point |
+| Event | Model | Meaning |
+| :--- | :--- | :--- |
+| `PM` | both | The point mutation |
+| `mut+`, `mut-` | both | Gain or loss of a mutant copy |
+| `wt+`, `wt-` | JSC | Gain or loss of a wild-type copy (the parental homolog is not resolved) |
+| `M+`, `M-` | JSC-AS | Gain or loss of a wild-type copy of the parental homolog that carries the mutation |
+| `O+`, `O-` | JSC-AS | Gain or loss of a copy of the other parental homolog |
+| `LOHmut` | both | Loss of all mutant copies |
+| `U` | both | Copy-number change while no mutant copy is present (before the mutation, or after all mutant copies are lost). For JSC-AS this includes changes of the major/minor split at the same total copy number |
+
+The two models describe the same process at different resolutions: each JSC-AS state corresponds to one JSC state, and with total copy numbers the two models give the same posterior for every JSC event. `M±` and `O±` need allele-specific copy numbers (`ref|alt|cn_maj|cn_min`); from total copy numbers the parental homolog of a wild-type gain or loss cannot be determined, so use `--events` (JSC) for total copy-number data.
 
 ## Errors and exit status
 

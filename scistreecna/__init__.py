@@ -43,12 +43,15 @@ from .scistreecna import (
     evaluate,
     map_copy_gain_and_loss,
     map_allele_specific_events,
+    map_events,
+    annotate_events,
+    jsc_branch_events,
     attach_cn_per_segment,
     call_genotypes,
     set_cuda_device,
     console,
 )
-from .allele_model import AlleleScisTreeCNA, AlleleStateSpace, AlleleTransitionProbability, homolog_events
+from .allele_model import AlleleScisTreeCNA, AlleleStateSpace, AlleleTransitionProbability, homolog_events, event_posteriors
 from .topological_sort import batch_topological_sort, topological_sort
 from .transition_solver import TransitionProbability
 

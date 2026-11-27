@@ -45,6 +45,12 @@ def main():
     parser.add_argument("--genotype", choices=["final", "placement"], default="final",
                         help="Genotype definition: 'final' (mutant copies present in the decoded genotype) or "
                              "'placement' (all cells below the mutation branch)")
+    parser.add_argument("--events", action="store_true", default=False,
+                        help="Write {prefix}_events.tsv with the copy-number and mutation events on every branch and "
+                             "site and their posterior probabilities (always on with --allele-specific)")
+    parser.add_argument("--event-min-posterior", type=float, default=0.0,
+                        help="Write only events whose posterior probability is at least this value "
+                             "(default 0: all events of the most likely ancestral states)")
     parser.add_argument("--cn-per-segment", default=None,
                         help="Optional file with one segment id per site (same order as the input rows); the copy number "
                              "of a segment is then attached to one site per segment")
@@ -106,25 +112,28 @@ def main():
     except Exception as e:
         console.print(f"Failed to save tree: {e}")
 
-    # Save allele-specific events
-    if args.allele_specific:
+    # Save branch events (JSC or JSC-AS)
+    if args.events or args.allele_specific:
         try:
-            from .scistreecna import map_allele_specific_events
-            ann = map_allele_specific_events(reads, tree, cell_names=cell_names, site_names=site_names,
-                                             cn_min=args.cn_min, cn_max=args.cn_max, ado=args.ado,
-                                             seq_error=args.seq_error, af=args.af, cn_noise=args.cn_noise)
+            from .scistreecna import map_events
+            ann = map_events(reads, tree, model="jsc-as" if args.allele_specific else "jsc",
+                             cell_names=cell_names, site_names=site_names,
+                             cn_min=args.cn_min, cn_max=args.cn_max, ado=args.ado,
+                             seq_error=args.seq_error, af=args.af, cn_noise=args.cn_noise)
             ev_path = f"{args.output}_events.tsv"
             with open(ev_path, "w") as f:
-                f.write("branch_to_node\tcells_below\tsite\tevent\tcopies\tstate_parent\tstate_child\n")
+                f.write("branch_to_node\tcells_below\tsite\tevent\tcopies\tstate_parent\tstate_child\tposterior\n")
                 for nd in util.TraversalGenerator()(ann):
-                    below = ",".join(sorted(nd.get_leaves())) if not nd.is_leaf() else nd.name
-                    for site, evs in nd.as_events.items():
-                        par = nd.parent.as_states.get(site, "") if not nd.is_root() else ""
+                    below = ",".join(sorted(lf.name for lf in nd.get_leaves()))
+                    for site, evs in nd.site_events.items():
+                        par = nd.parent.site_states.get(site, "") if not nd.is_root() else ""
                         for e, k in evs:
-                            f.write(f"{nd.name}\t{below}\t{site}\t{e}\t{k}\t{par}\t{nd.as_states[site]}\n")
-            console.print(f"Allele-specific events saved to {ev_path}")
+                            p = nd.site_posterior[site][e]
+                            if p >= args.event_min_posterior:
+                                f.write(f"{nd.name}\t{below}\t{site}\t{e}\t{k}\t{par}\t{nd.site_states[site]}\t{p:.3f}\n")
+            console.print(f"Branch events saved to {ev_path}")
         except Exception as e:
-            console.print(f"Failed to map allele-specific events: {e}")
+            console.print(f"Failed to map branch events: {e}")
 
     # Save Genotype
     try:

@@ -177,6 +177,51 @@ def _allele_specific_cn_logterm_gpu(cn_maj, cn_min, g0_arr, g1_arr, cn_err):
     return acc.astype(cp.float32)
 
 
+JSC_EVENT_CATS = ("PM", "mut+", "mut-", "wt+", "wt-", "LOHmut", "U")
+
+
+def jsc_branch_events(sp, sc):
+    """Classify the change from parent state sp = (g0, g1) to child state sc on one branch
+    (JSC model). Returns a list of (event, k), k = number of copies, event in
+      'PM'          point mutation on this branch
+      'mut+'/'mut-' gain/loss of mutant copies
+      'wt+'/'wt-'   gain/loss of wild-type copies (the parental homolog is not resolved by
+                    JSC; the JSC-AS model splits these into M+/M- and O+/O-)
+      'LOHmut'      all mutant copies lost
+      'U'           change of the copy number while no mutant copy is present, i.e. before
+                    the PM or after LOHmut, reported as (c_parent, c_child).
+    Same conventions as allele_model.branch_events."""
+    w0, m0 = sp
+    w1, m1 = sc
+    ev = []
+    if m0 == 0 and m1 == 0:
+        if w0 != w1:
+            ev.append(("U", (w0, w1)))
+        return ev
+    if m0 >= 1 and m1 == 0:
+        ev.append(("LOHmut", m0))
+        if w1 != w0:
+            ev.append(("U", (w0, w1)))
+        return ev
+    if m0 == 0:  # PM on this branch: one wild-type copy became mutant
+        ev.append(("PM", 1))
+        if m1 > 1:
+            ev.append(("mut+", m1 - 1))
+        w0 -= 1
+    elif m1 != m0:
+        ev.append(("mut+" if m1 > m0 else "mut-", abs(m1 - m0)))
+    if w1 != w0:
+        ev.append(("wt+" if w1 > w0 else "wt-", abs(w1 - w0)))
+    return ev
+
+
+def _lse(x, axis):
+    """log-sum-exp over `axis` that returns -inf (not nan) for all -inf slices."""
+    mx = x.max(axis=axis, keepdims=True)
+    mx = cp.where(cp.isfinite(mx), mx, 0.0)
+    return cp.log(cp.exp(x - mx).sum(axis=axis)) + cp.squeeze(mx, axis=axis)
+
+
 class NodeBatchLoader:
     """Yields nodes across several trees in node-count-bounded batches.
 
@@ -320,6 +365,110 @@ class ScisTreeCNA:
     def mutant_copies(self, state):
         """Number of mutant copies in a decoded state tuple ((g0, g1) -> g1)."""
         return state[1]
+
+    # ------------------------------------------------------------------ branch events
+    # Event categories of this state space and the rule that classifies the change from a
+    # parent state to a child state on one branch. JSC-AS overrides both (allele_model).
+    EVENT_CATS = JSC_EVENT_CATS
+
+    @staticmethod
+    def branch_events(sp, sc):
+        return jsc_branch_events(sp, sc)
+
+    def event_indicator(self):
+        """(n_cat, N, N) 0/1 array on the GPU: [k, a, b] = 1 iff category k is among
+        branch_events(state a, state b)."""
+        if getattr(self, "_event_E", None) is None:
+            pos = {c: k for k, c in enumerate(self.EVENT_CATS)}
+            E = np.zeros((len(self.EVENT_CATS), self.N, self.N))
+            for i in range(self.N):
+                for j in range(self.N):
+                    for ev, _ in self.branch_events(self.index2state[i], self.index2state[j]):
+                        E[pos[ev], i, j] = 1.0
+            self._event_E = cp.asarray(E)
+        return self._event_E
+
+    def _event_posteriors_one_placement(self, probs, tree, sites, pm_name, root_idx, E):
+        """Sum-product (inside/outside) on `tree` for a given PM placement of every site.
+
+        pm_name[j]: name of the node whose entering branch carries the PM of site j ("" if
+        the PM is on the stem edge or absent); root_idx[j]: the founder state of site j.
+        Returns ({node.name: (m, n_cat) posterior of each category on the branch entering
+        the node}, logZ (m,)); logZ equals the placement likelihood of marginal_evaluate_dp."""
+        m, N = len(sites), self.N
+        tauF = self.tran_prob_mutation_free.astype(cp.float64)
+        tauM = self.tran_prob_mutation.astype(cp.float64)
+        sites_gpu = cp.asarray(sites)
+        order = self._post_order(tree)
+        T, U, msg = {}, {}, {}
+        for node in order:  # inside pass
+            if not node._children:
+                U[id(node)] = probs[int(node.name)][sites_gpu].astype(cp.float64)
+            else:
+                U[id(node)] = sum(msg[id(c)] for c in node._children)
+            if node is not tree.root:
+                mask = cp.asarray(pm_name == node.name)
+                T[id(node)] = cp.where(mask[:, None, None], tauM[None], tauF[None])  # (m, Np, Nc)
+                msg[id(node)] = _lse(T[id(node)] + U[id(node)][:, None, :], axis=2)
+        ar = cp.arange(m)
+        root_idx = cp.asarray(root_idx)
+        logZ = U[id(tree.root)][ar, root_idx]
+        O = {id(tree.root): cp.where(cp.arange(N)[None, :] == root_idx[:, None], 0.0, -cp.inf)}
+        post = {}
+        for node in reversed(order):  # outside pass
+            for c in node._children:
+                A = O[id(node)] + sum(msg[id(s)] for s in node._children if s is not c)  # (m, Np)
+                P = cp.exp(A[:, :, None] + T[id(c)] + U[id(c)][:, None, :] - logZ[:, None, None])
+                post[c.name] = cp.einsum("mab,kab->mk", P, E)
+                O[id(c)] = _lse(A[:, :, None] + T[id(c)], axis=1)
+        return post, logZ
+
+    def event_posteriors(self, probs, tree, sites=None, top_k=5):
+        """Posterior probability of every event category on every branch and site.
+
+        For a site, the posterior of category k on the branch entering node v is
+            sum_e w_e sum_{a, b: k in branch_events(a, b)} P(X_parent(v) = a, X_v = b | data, PM on e),
+        with the pair posteriors from one sum-product pass per PM placement e and w_e the
+        posterior weight of the placement (softmax of the per-placement likelihoods of
+        marginal_evaluate_dp). Only the `top_k` most likely placements of each site are summed
+        and their weights renormalised.
+
+        Returns (post, mass, cats): post = {node.name: (len(sites), n_cat) numpy array} (the
+        root entry holds the stem-edge events PM / mut+), mass = (len(sites),) weight of the
+        summed placements before renormalisation, cats = self.EVENT_CATS.
+        """
+        ncell, nsite, N = probs.shape
+        sites = np.arange(nsite) if sites is None else np.asarray(list(sites))
+        _, _, L = self.marginal_evaluate_dp(probs, tree, return_all=True)
+        L = cp.asnumpy(L).astype(np.float64)[:, sites]  # (n_entries, m)
+        W = np.exp(L - L.max(axis=0, keepdims=True))
+        W /= W.sum(axis=0, keepdims=True)
+        entries = self._placement_entries(tree)
+        k = min(top_k, len(entries))
+        top = np.argsort(-W, axis=0)[:k]
+        wtop = np.take_along_axis(W, top, axis=0)
+        mass = wtop.sum(axis=0)
+        wtop = wtop / mass
+        E = self.event_indicator()
+        cats = self.EVENT_CATS
+        pm_pos, mut_pos = cats.index("PM"), cats.index("mut+")
+        acc = None
+        for j in range(k):
+            idx = top[j]
+            pm_name = np.array([entries[i][1].name if entries[i][0] == "pm" else "" for i in idx], dtype=object)
+            kind = np.array([entries[i][0] for i in idx])
+            root_idx = np.array([{"het": self.ROOT_HET_IDX, "hom": self.ROOT_HOM_IDX}.get(t, self.ROOT_WT_IDX)
+                                 for t in kind], dtype=np.int64)
+            post, _ = self._event_posteriors_one_placement(probs, tree, sites, pm_name, root_idx, E)
+            post = {nm: cp.asnumpy(v) for nm, v in post.items()}
+            stem = np.zeros((len(sites), len(cats)))
+            stem[:, pm_pos] = np.isin(kind, ["het", "hom"])
+            stem[:, mut_pos] = kind == "hom"
+            post[tree.root.name] = stem
+            w = wtop[j][:, None]
+            acc = {nm: w * v for nm, v in post.items()} if acc is None else \
+                {nm: acc[nm] + w * v for nm, v in post.items()}
+        return acc, mass, cats
 
     # def index_gt(self, i, j):
     #     return int((i+j) * (i+j+1) / 2 + i - int((self.CN_MIN) * (self.CN_MIN + 1) / 2))
@@ -800,7 +949,7 @@ class ScisTreeCNA:
                     node.Q += sib.U_.reshape(nsite, 1, self.N)
                 node.Q = util.log_matmul(node.Q, tran_prob_mut_free_broadcast)
 
-    def marginal_evaluate_dp(self, probs, tree):
+    def marginal_evaluate_dp(self, probs, tree, return_all=False):
         """
         DP speedup
 
@@ -813,6 +962,8 @@ class ScisTreeCNA:
         Returns:
             max_L:    sum over sites of the best per-site likelihood (best branch).
             indicies: argmax branch index per site (which branch carries the PM).
+            likelihoods (only with return_all=True): (n_entries, nsite) log-likelihood of
+                every PM placement, in the order of _placement_entries.
         """
         nsite = probs.shape[1]
         self.calcualte_U(tree, probs)
@@ -843,6 +994,8 @@ class ScisTreeCNA:
         # print('ll', likelihoods)
         indicies = cp.argmax(likelihoods, axis=0)  # best PM branch per site
         max_L = likelihoods.max(axis=0).sum()
+        if return_all:
+            return max_L, indicies, likelihoods
         return max_L, indicies
 
     # def _bfs(self, node, site_index, state_index):
@@ -1693,7 +1846,8 @@ def infer(
         tree, name_map={str(i): name for i, name in enumerate(cell_names)}
     )
 
-    console.rule()
+    if verbose:
+        console.rule()
     return tree, geno
 
 
@@ -1732,6 +1886,89 @@ def attach_cn_per_segment(reads, segments):
     return reads
 
 
+def annotate_events(model, decoded_trees, site_names):
+    """Branch events of decoded trees (one per site, nodes carrying .cn = decoded state).
+
+    Returns a copy of the first tree whose nodes carry, for the branch entering the node,
+    `site_events[site] = [(event, k), ...]` (model.branch_events; the root holds the stem-edge
+    events PM / mut+) and `site_states[site]` = decoded state."""
+    traversor = util.TraversalGenerator()
+    tree = decoded_trees[0].copy()
+    by_name = {}
+    for node in traversor(tree):
+        node.site_events, node.site_states = {}, {}
+        by_name[node.name] = node
+    for d_tree, name in zip(decoded_trees, site_names):
+        for node in traversor(d_tree):
+            tgt = by_name[node.name]
+            tgt.site_states[name] = tuple(node.cn)
+            if node.is_root():
+                g1 = model.mutant_copies(node.cn)
+                if g1 > 0:
+                    tgt.site_events[name] = [("PM", 1)] + ([("mut+", g1 - 1)] if g1 > 1 else [])
+                continue
+            ev = model.branch_events(tuple(node.parent.cn), tuple(node.cn))
+            if ev:
+                tgt.site_events[name] = ev
+    return tree
+
+
+def map_events(
+    reads,
+    tree,
+    model="jsc",
+    cell_names=None,
+    site_names=None,
+    cn_min=1,
+    cn_max=5,
+    ado=0.1,
+    seq_error=0.01,
+    af=0.5,
+    cn_noise=0.05,
+    sites=None,
+    posterior=True,
+    top_k=5,
+):
+    """Copy-number and mutation events on the branches of `tree`, with posterior probabilities.
+
+    model="jsc": states (g0, g1); events PM, mut+/mut- (mutant copies), wt+/wt- (wild-type
+    copies), LOHmut (all mutant copies lost), U (change while no mutant copy is present); see
+    jsc_branch_events. model="jsc-as": homolog-resolved states (c_M, c_O, g1); wt+/wt- are
+    split into M+/M- (wild-type copies of the mutation-bearing homolog) and O+/O- (other
+    homolog); see allele_model.branch_events. Telling M from O apart needs allele-specific
+    copy numbers (ref|alt|cn_maj|cn_min) in `reads`.
+
+    Events are those of the most likely states of all nodes (Viterbi, given the best PM
+    placement). Returns a copy of `tree` whose nodes carry, for the branch entering the node,
+    `site_events[site]`, `site_states[site]` and, with posterior=True,
+    `site_posterior[site] = {event: probability}`: the posterior probability of each event
+    category on that branch, summed over all ancestral states and over the `top_k` most
+    likely PM placements of the site (ScisTreeCNA.event_posteriors).
+    """
+    assert model in ("jsc", "jsc-as"), f"unknown model {model!r}"
+    reads = np.asarray(reads)
+    n_sites, n_cells, _ = reads.shape
+    if cell_names is None:
+        cell_names = util.get_default_cell_names(n_cells)
+    if site_names is None:
+        site_names = util.get_default_site_names(n_sites)
+    if isinstance(tree, str):
+        tree = util.from_newick(tree)
+    tree = util.relabel(tree, name_map={name: str(i) for i, name in enumerate(cell_names)})
+    cn_avg = estimate_copy_number(total_copy_number(reads), tree)
+    s = _build_model(model, cn_max, cn_min, cn_avg, n_cells)
+    probs = s.init_prob_leaves_gpu(reads, ado=ado, seqerr=seq_error, cnerr=cn_noise, af=af)
+    sites = list(range(n_sites)) if sites is None else list(sites)
+    snames = [site_names[i] for i in sites]
+    ann = annotate_events(s, s.viterbi_decoding(probs, tree, sites), snames)
+    if posterior:
+        post, _, cats = s.event_posteriors(probs, tree, sites, top_k=top_k)
+        for nd in util.TraversalGenerator()(ann):
+            P = post[nd.name]
+            nd.site_posterior = {sn: dict(zip(cats, map(float, P[j]))) for j, sn in enumerate(snames)}
+    return util.relabel(ann, name_map={str(i): name for i, name in enumerate(cell_names)})
+
+
 def map_allele_specific_events(
     reads,
     tree,
@@ -1744,33 +1981,20 @@ def map_allele_specific_events(
     af=0.5,
     cn_noise=0.05,
     sites=None,
+    posterior=True,
+    top_k=5,
 ):
-    """Decode homolog-resolved copy-number events on the branches of `tree` (JSC-AS model).
-
-    Returns a copy of `tree` whose nodes carry `as_states[site] = (c_M, c_O, g1)` and
-    `as_events[site] = [(event, k), ...]` for the branch entering the node, with events
-    'PM', 'M+'/'M-' (wild-type copies of the mutation-bearing homolog), 'mut+'/'mut-'
-    (mutant copies), 'O+'/'O-' (other homolog), 'LOHmut' (all mutant copies lost) and
-    'U' (unphased gain/loss when no mutant copy is present). See allele_model.branch_events.
-    """
-    from .allele_model import AlleleScisTreeCNA, homolog_events
-    reads = np.asarray(reads)
-    n_sites, n_cells, _ = reads.shape
-    if cell_names is None:
-        cell_names = util.get_default_cell_names(n_cells)
-    if site_names is None:
-        site_names = util.get_default_site_names(n_sites)
-    if isinstance(tree, str):
-        tree = util.from_newick(tree)
-    tree = util.relabel(tree, name_map={name: str(i) for i, name in enumerate(cell_names)})
-    cn_avg = estimate_copy_number(total_copy_number(reads), tree)
-    s = AlleleScisTreeCNA(CN_MAX=cn_max, CN_MIN=cn_min, LAMBDA_C=cn_avg, LAMBDA_S=1,
-                          LAMBDA_T=2 * n_cells - 1, verbose=False)
-    probs = s.init_prob_leaves_gpu(reads, ado=ado, seqerr=seq_error, cnerr=cn_noise, af=af)
-    sites = list(range(n_sites)) if sites is None else list(sites)
-    decoded = s.viterbi_decoding(probs, tree, sites)
-    ann = homolog_events(decoded, [site_names[i] for i in sites])
-    return util.relabel(ann, name_map={str(i): name for i, name in enumerate(cell_names)})
+    """map_events with the JSC-AS model. For compatibility the nodes also carry the
+    attributes `as_events`, `as_states` and (with posterior=True) `as_posterior`, which are
+    the same objects as `site_events`, `site_states` and `site_posterior`."""
+    ann = map_events(reads, tree, model="jsc-as", cell_names=cell_names, site_names=site_names,
+                     cn_min=cn_min, cn_max=cn_max, ado=ado, seq_error=seq_error, af=af,
+                     cn_noise=cn_noise, sites=sites, posterior=posterior, top_k=top_k)
+    for nd in util.TraversalGenerator()(ann):
+        nd.as_events, nd.as_states = nd.site_events, nd.site_states
+        if posterior:
+            nd.as_posterior = nd.site_posterior
+    return ann
 
 
 def evaluate(

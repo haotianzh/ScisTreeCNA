@@ -34,6 +34,8 @@ import cupy as cp
 from . import util
 from .scistreecna import ScisTreeCNA
 
+EVENT_CATS = ("PM", "mut+", "mut-", "M+", "M-", "O+", "O-", "LOHmut", "U")
+
 
 class AlleleStateSpace:
     def __init__(self, cn_min, cn_max):
@@ -158,6 +160,12 @@ def _logpcn(obs, true, xi):
 
 class AlleleScisTreeCNA(ScisTreeCNA):
     """ScisTreeCNA with the JSC-AS state space. All DP / search code is inherited."""
+
+    EVENT_CATS = EVENT_CATS
+
+    @staticmethod
+    def branch_events(sp, sc):
+        return branch_events(sp, sc)
 
     def __init__(self, CN_MAX=5, CN_MIN=1, LAMBDA_C=1, LAMBDA_S=1, LAMBDA_T=50, verbose=False):
         self.CN_MAX, self.CN_MIN = CN_MAX, CN_MIN
@@ -293,3 +301,11 @@ def homolog_events(decoded_trees, site_names=None):
             if ev:
                 tgt.as_events[name] = ev
     return tree
+
+
+# ----------------------------------------------------------------------------- event posteriors
+
+def event_posteriors(model, probs, tree, sites=None, top_k=5):
+    """Same as model.event_posteriors(probs, tree, sites, top_k) (ScisTreeCNA.event_posteriors);
+    works for both the JSC and the JSC-AS model."""
+    return model.event_posteriors(probs, tree, sites, top_k=top_k)

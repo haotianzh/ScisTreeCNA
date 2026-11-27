@@ -153,6 +153,17 @@ for node in scna.util.TraversalGenerator()(ann):
 ```
 Events on the branch entering a node: `PM`, `M+`/`M-` (wild-type copy of the mutation-bearing homolog gained/lost), `mut+`/`mut-` (mutant copy), `O+`/`O-` (other homolog), `LOHmut` (all mutant copies lost), `U` (gain/loss of a parental copy before the mutation; homologs are then unphased). CLI: `scistreecna --allele-specific ...` writes `{prefix}_events.tsv`.
 
+### Branch events with posterior probabilities (both models)
+
+`map_events` reports the events on every branch and site together with their posterior probability (summed over all ancestral states and the most likely mutation placements), for the default JSC model or for JSC-AS:
+
+```python
+ann = scna.map_events(reads, tree, model="jsc", cell_names=cell_names)   # or model="jsc-as"
+for node in scna.util.TraversalGenerator()(ann):
+    print(node.name, node.site_events, node.site_posterior)
+```
+The JSC model reports `PM`, `mut+`/`mut-`, `wt+`/`wt-` (wild-type copy gained/lost; homolog not resolved), `LOHmut` and `U`; JSC-AS splits `wt+`/`wt-` into `M+`/`M-` and `O+`/`O-`, which needs allele-specific copy numbers. CLI: `scistreecna --events ...` (JSC) or `--allele-specific` (JSC-AS); `--event-min-posterior 0.8` keeps only confident events.
+
 Other options: `genotype="final"` (default; a cell is mutant iff its decoded genotype has mutant copies) or `"placement"` (all cells below the mutation branch); `segments=[...]` (one segment id per site) attaches a shared copy-number call to one site per segment (CLI: `--cn-per-segment file`, `--genotype`).
 
 
