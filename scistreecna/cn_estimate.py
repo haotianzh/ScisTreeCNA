@@ -9,13 +9,15 @@ class CNEstimator:
     needed to explain observed leaf copy numbers on a tree.
 
     Used to calibrate the LAMBDA_C (CNM) rate. cns is the per-leaf observed
-    total copy number, indexed by integer leaf name.
+    total copy number, indexed by integer leaf name; negative values are missing
+    and place no constraint on the leaf.
     """
 
     def __init__(self, cns):
         self.cns = cns
-        self.max_cn = max(cns)
-        self.min_cn = min(cns)
+        observed = [c for c in cns if c >= 0] or [0]  # all missing -> zero changes
+        self.max_cn = max(observed)
+        self.min_cn = min(observed)
         self.range_cn = range(self.min_cn, self.max_cn + 1)
         self.traversor = util.TraversalGenerator()
 
@@ -30,11 +32,12 @@ class CNEstimator:
         # Post-order so every child's mins[] is ready before its parent.
         for node in self.traversor(tree, order="post"):
             if node.is_leaf():
-                # Leaf: cost to assign CN c is the distance from the observed CN.
+                # Leaf: cost to assign CN c is the distance from the observed CN
+                # (zero for every c if the CN is missing).
                 node.cn = self.cns[int(node.name)]
                 node.mins = {}
                 for c in self.range_cn:
-                    node.mins[c] = abs(c - node.cn)
+                    node.mins[c] = abs(c - node.cn) if node.cn >= 0 else 0
             else:
                 # Internal (binary) node: for each candidate CN c, pick child CNs
                 # a, b minimizing child subtree costs plus the |c-a|, |c-b| edge

@@ -105,7 +105,8 @@ def _allele_specific_cn_logterm_gpu(cn_maj, cn_min, g0_arr, g1_arr, cn_err):
     where k = number of wild-type copies sitting on the mutated homolog, so the
     true (unordered) allele-specific copy pair is {g1+k, g0-k}, and
 
-        Phi({M,m} | {c1,c2}) = Pcn(M|c1)Pcn(m|c2) + Pcn(M|c2)Pcn(m|c1)   (single term if c1==c2)
+        Phi({M,m} | {c1,c2}) = Pcn(M|c1)Pcn(m|c2) + Pcn(M|c2)Pcn(m|c1)   (single term if M==m,
+                               i.e. a tie in the sorted observed pair is counted once)
         Pcn(o|t)             = (1-cn_err)*1[o==t] + cn_err*Poisson(o; lambda=t)
 
     The symmetric Phi marginalizes over which homolog the caller labelled
@@ -167,7 +168,8 @@ def _allele_specific_cn_logterm_gpu(cn_maj, cn_min, g0_arr, g1_arr, cn_err):
         logbin = logfact[g0i] - logfact[k] - logfact[g0mk_i] - g0 * log2   # (1,1,N)
         a = logpcn(M, Mi, c1) + logpcn(mn, mni, c2)
         b = logpcn(M, Mi, c2) + logpcn(mn, mni, c1)
-        logphi = cp.where(c1 == c2, a, cp.logaddexp(a, b))
+        # the observed pair is sorted, so a tie in the OBSERVED pair is counted once
+        logphi = cp.where(M == mn, a, cp.logaddexp(a, b))
         term = logbin + logphi
         term = cp.where(g0i >= k, term, NEG_INF)   # mask invalid k (k > g0)
         acc = cp.logaddexp(acc, term)

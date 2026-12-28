@@ -21,7 +21,8 @@ likelihood; the extension only adds resolution, it never changes the total-CN mo
 
 Leaf likelihood: P(reads | g0, g1) (unchanged) times
     total-CN input:  P(z | c_M + c_O)                      (JSC copy-number term)
-    allele input:    P(c_maj | max(c_M, c_O)) P(c_min | min(c_M, c_O))
+    allele input:    P(c_maj, c_min | A, B) = P(c_maj|A) P(c_min|B) + 1[c_maj != c_min] P(c_min|A) P(c_maj|B),
+                     A = max(c_M, c_O), B = min(c_M, c_O) (sorted, unphased calls)
 with the same noise mixture P(o | t) = (1-xi) 1[o=t] + xi Poisson(o; t) as the JSC model.
 Allele-specific calls are unphased (major/minor), which is why only the unordered pair enters.
 
@@ -212,7 +213,15 @@ class AlleleScisTreeCNA(ScisTreeCNA):
         if allele:
             cmaj = cp.asarray(reads[:, :, 2].T)[:, :, None]
             cmin = cp.asarray(reads[:, :, 3].T)[:, :, None]
-            term = _logpcn(cmaj, cp.maximum(cM, cO), cnerr) + _logpcn(cmin, cp.minimum(cM, cO), cnerr)
+            # The calls are unphased and sorted (c_maj >= c_min) after the noise has acted on each
+            # homolog, so both assignments of the observed pair to the true pair (A, B) contribute
+            # when c_maj != c_min, and a tie is counted once:
+            #   P(c_maj, c_min | A, B) = P(c_maj|A) P(c_min|B) + 1[c_maj != c_min] P(c_min|A) P(c_maj|B),
+            # which sums to one over all sorted pairs.
+            A, B = cp.maximum(cM, cO), cp.minimum(cM, cO)
+            straight = _logpcn(cmaj, A, cnerr) + _logpcn(cmin, B, cnerr)
+            swapped = _logpcn(cmin, A, cnerr) + _logpcn(cmaj, B, cnerr)
+            term = cp.where(cmaj == cmin, straight, cp.logaddexp(straight, swapped))
             term = cp.where((cmaj < 0) | (cmin < 0), 0.0, term)
         else:
             z = cp.asarray(reads[:, :, 2].T)[:, :, None]
